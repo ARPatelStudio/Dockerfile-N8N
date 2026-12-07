@@ -5,10 +5,10 @@ ARG N8N_VERSION=latest
 FROM docker.io/n8nio/n8n:${N8N_VERSION}
 
 # OCI Standard Metadata
-LABEL org.opencontainers.image.title="Universal n8n Production Container" \
-      org.opencontainers.image.description="Platform-agnostic n8n image for Render, Railway, Fly.io, Koyeb, Cloud Run, and Local Docker"
+LABEL org.opencontainers.image.title="Universal n8n Production Container (Low-RAM Optimized)" \
+      org.opencontainers.image.description="Platform-agnostic n8n image with auto heap sizing for Render, Railway, Fly.io, Koyeb, Cloud Run, and Local Docker"
 
-# Core Network & Reverse Proxy Defaults (all overridable at runtime via platform env vars)
+# Core Network, Reverse Proxy & Memory-Safe Defaults (all overridable via platform env vars)
 ENV N8N_LISTEN_ADDRESS=0.0.0.0 \
     N8N_HOST=0.0.0.0 \
     N8N_PORT=5678 \
@@ -19,12 +19,16 @@ ENV N8N_LISTEN_ADDRESS=0.0.0.0 \
     N8N_ENFORCE_SETTINGS_FILE_PERMISSIONS=true \
     N8N_DIAGNOSTICS_ENABLED=false \
     N8N_VERSION_NOTIFICATIONS_ENABLED=false \
-    # Storage & Memory Protection (auto-cleans old execution logs)
+    N8N_METRICS=false \
+    # Low-RAM & Storage Protection
+    N8N_DEFAULT_BINARY_DATA_MODE=filesystem \
+    N8N_CONCURRENCY_PRODUCTION_LIMIT=5 \
+    DB_SQLITE_POOL_SIZE=2 \
     EXECUTIONS_DATA_PRUNE=true \
     EXECUTIONS_DATA_MAX_AGE=168 \
     EXECUTIONS_DATA_PRUNE_MAX_COUNT=5000
 
-# Universal Boot Wrapper (auto-adapts to Cloud Platform PORT, HTTPS URLs, and PID 1 signals)
+# Universal Boot Wrapper (auto-adapts to Cloud PORT, HTTPS URLs, Container RAM, and PID 1 signals)
 COPY --chown=node:node --chmod=755 <<'EOF' /usr/local/bin/universal-entrypoint.sh
 #!/bin/sh
 set -eu
@@ -58,7 +62,45 @@ if [ -z "${N8N_SECURE_COOKIE:-}" ]; then
   esac
 fi
 
-# 5. Select Official Entrypoint + Graceful PID 1 Reaping via tini (only when PID is 1)
+# 5. Auto-tune Node.js V8 Heap from Container cgroup RAM Limit (prevents OOM on 512MB tiers)
+if [ -z "${NODE_OPTIONS:-}" ]; then
+  MEM_LIMIT_BYTES=""
+  if [ -r /sys/fs/cgroup/memory.max ]; then
+    VAL="$(cat /sys/fs/cgroup/memory.max 2>/dev/null || true)"
+    case "$VAL" in
+      ""|max|*[!0-9]*) ;;
+      *)
+        if [ "${#VAL}" -le 12 ]; then
+          MEM_LIMIT_BYTES="$VAL"
+        fi
+        ;;
+    esac
+  elif [ -r /sys/fs/cgroup/memory/memory.limit_in_bytes ]; then
+    VAL="$(cat /sys/fs/cgroup/memory/memory.limit_in_bytes 2>/dev/null || true)"
+    case "$VAL" in
+      ""|*[!0-9]*) ;;
+      *)
+        if [ "${#VAL}" -le 12 ]; then
+          MEM_LIMIT_BYTES="$VAL"
+        fi
+        ;;
+    esac
+  fi
+
+  if [ -n "$MEM_LIMIT_BYTES" ]; then
+    MEM_MB=$((MEM_LIMIT_BYTES / 1024 / 1024))
+    if [ "$MEM_MB" -gt 0 ] && [ "$MEM_MB" -le 8192 ]; then
+      HEAP_MB=$((MEM_MB * 75 / 100))
+      if [ "$HEAP_MB" -lt 256 ]; then HEAP_MB=256; fi
+      if [ "$HEAP_MB" -gt 4096 ]; then HEAP_MB=4096; fi
+      export NODE_OPTIONS="--max-old-space-size=${HEAP_MB}"
+    fi
+  elif [ -n "${RENDER:-}" ]; then
+    export NODE_OPTIONS="--max-old-space-size=384"
+  fi
+fi
+
+# 6. Select Official Entrypoint + Graceful PID 1 Reaping via tini (only when PID is 1)
 if [ -x "/docker-entrypoint.sh" ]; then
   TARGET="/docker-entrypoint.sh"
 else
@@ -77,9 +119,9 @@ USER node
 
 EXPOSE 5678
 
-# Built-in Zero-Dependency Healthcheck (works with dynamic PORT)
-HEALTHCHECK --interval=30s --timeout=10s --start-period=60s --retries=3 \
-  CMD node -e "fetch('http://127.0.0.1:' + (process.env.PORT || process.env.N8N_PORT || 5678) + '/healthz').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"
+# Ultra-Low-RAM Healthcheck (prefers BusyBox wget; falls back to 64MB-capped Node fetch)
+HEALTHCHECK --interval=60s --timeout=10s --start-period=120s --retries=3 \
+  CMD sh -c 'P="${PORT:-${N8N_PORT:-5678}}"; if command -v wget >/dev/null 2>&1; then wget -qO- "http://127.0.0.1:${P}/healthz" >/dev/null; else NODE_OPTIONS="--max-old-space-size=64" node -e "fetch(\"http://127.0.0.1:${P}/healthz\").then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"; fi'
 
 ENTRYPOINT ["/usr/local/bin/universal-entrypoint.sh"]
 CMD ["start"]
