@@ -5,10 +5,10 @@ ARG N8N_VERSION=latest
 FROM docker.io/n8nio/n8n:${N8N_VERSION}
 
 # OCI Standard Metadata
-LABEL org.opencontainers.image.title="Universal n8n Production Container (Low-RAM Optimized)" \
-      org.opencontainers.image.description="Platform-agnostic n8n image with auto heap sizing for Render, Railway, Fly.io, Koyeb, Cloud Run, and Local Docker"
+LABEL org.opencontainers.image.title="Universal n8n Production Container (Low-RAM + Keep-Alive)" \
+      org.opencontainers.image.description="Platform-agnostic n8n image with auto heap sizing and optional self-ping for Render, Railway, Fly.io, Koyeb, Cloud Run, and Local Docker"
 
-# Core Network, Reverse Proxy & Memory-Safe Defaults (all overridable via platform env vars)
+# Core Network, Reverse Proxy, Memory-Safe & Self-Ping Defaults (all overridable via platform env vars)
 ENV N8N_LISTEN_ADDRESS=0.0.0.0 \
     N8N_HOST=0.0.0.0 \
     N8N_PORT=5678 \
@@ -26,9 +26,12 @@ ENV N8N_LISTEN_ADDRESS=0.0.0.0 \
     DB_SQLITE_POOL_SIZE=2 \
     EXECUTIONS_DATA_PRUNE=true \
     EXECUTIONS_DATA_MAX_AGE=168 \
-    EXECUTIONS_DATA_PRUNE_MAX_COUNT=5000
+    EXECUTIONS_DATA_PRUNE_MAX_COUNT=5000 \
+    # Optional Self-Ping Keep-Alive (600s = 10 min; set ENABLE_SELF_PING=false in platform env to disable)
+    ENABLE_SELF_PING=true \
+    SELF_PING_INTERVAL=600
 
-# Universal Boot Wrapper (auto-adapts to Cloud PORT, HTTPS URLs, Container RAM, and PID 1 signals)
+# Universal Boot Wrapper (auto-adapts to Cloud PORT, HTTPS URLs, Container RAM, Self-Ping, and PID 1 signals)
 COPY --chown=node:node --chmod=755 <<'EOF' /usr/local/bin/universal-entrypoint.sh
 #!/bin/sh
 set -eu
@@ -100,7 +103,33 @@ if [ -z "${NODE_OPTIONS:-}" ]; then
   fi
 fi
 
-# 6. Select Official Entrypoint + Graceful PID 1 Reaping via tini (only when PID is 1)
+# 6. Optional Lightweight Self-Ping Loop (keeps active HTTPS instances warm; cannot wake already-slept instances)
+if [ "${ENABLE_SELF_PING:-false}" = "true" ]; then
+  case "${N8N_WEBHOOK_URL:-}" in
+    https://*)
+      INTERVAL="${SELF_PING_INTERVAL:-600}"
+      case "$INTERVAL" in
+        ""|*[!0-9]*) INTERVAL=600 ;;
+      esac
+      if [ "$INTERVAL" -lt 60 ]; then INTERVAL=60; fi
+      PING_URL="${N8N_WEBHOOK_URL%/}/healthz"
+
+      (
+        set +e
+        while true; do
+          sleep "$INTERVAL"
+          if command -v wget >/dev/null 2>&1; then
+            wget -qO /dev/null -T 10 "$PING_URL" 2>/dev/null || true
+          else
+            NODE_OPTIONS="--max-old-space-size=64" node -e "fetch(process.argv[1], { signal: AbortSignal.timeout(10000) }).catch(() => {})" "$PING_URL" >/dev/null 2>&1 || true
+          fi
+        done
+      ) &
+      ;;
+  esac
+fi
+
+# 7. Select Official Entrypoint + Graceful PID 1 Reaping via tini (only when PID is 1)
 if [ -x "/docker-entrypoint.sh" ]; then
   TARGET="/docker-entrypoint.sh"
 else
